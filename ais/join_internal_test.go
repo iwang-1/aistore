@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,104 @@ import (
 //
 // join and keepalive
 //
+
+func TestPrimaryContactGap(t *testing.T) {
+	var (
+		p     = newTestProxy(t, false)
+		smap  = p.owner.smap.get().clone()
+		hb    = newHB(10 * time.Second)
+		pkr   = &palive{p: p, keepalive: keepalive{hb: hb}}
+		tsi   = newSnode("target", apc.Target)
+		psi   = newSnode("proxy", apc.Proxy)
+		start = mono.NanoTime()
+	)
+	smap.addTarget(tsi)
+	smap.addProxy(psi)
+	hb.HeardFrom(tsi.ID(), start)
+	hb.HeardFrom(psi.ID(), start+1)
+	last := pkr.peerContact(smap, 0)
+	tassert.Fatalf(t, last == start+1, "missed more recent proxy contact")
+
+	// the skipped proxy hasn't responded either
+	hb.HeardFrom(p.SID(), start+2)
+	tassert.Fatalf(t, pkr.peerContact(smap, last) == 0, "unexpected peer contact")
+	hb.HeardFrom(tsi.ID(), last+int64(20*time.Second))
+	tassert.Fatalf(t, pkr.peerContact(smap, last)-last == int64(20*time.Second), "missed successful retry")
+
+	// a late reply must not hide an earlier one
+	hb.HeardFrom(psi.ID(), last+int64(time.Second))
+	tassert.Fatalf(t, pkr.peerContact(smap, last)-last == int64(time.Second), "overestimated silence")
+}
+
+func TestKeepaliveRetryConflict(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusConflict)
+		} // public fallback would return 200
+	}))
+	t.Cleanup(srv.Close)
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	tassert.CheckFatal(t, err)
+	psi := newSnode("elected", apc.Proxy)
+	psi.ControlNet.Init("http", host, port)
+	psi.PubNet.Init("http", "localhost", port)
+
+	for _, last := range []bool{false, true} {
+		calls.Store(0)
+		p := newTestProxy(t, false)
+		pkr := &palive{p: p}
+		pkr.keepalive.init(pkr, mock.NewStatsTracker(), nil, "palive", time.Hour)
+		p.keepalive = pkr
+		pkr.openCh(2)
+		var ok, stopped bool
+		if last {
+			ticker := time.NewTicker(time.Millisecond)
+			ok, stopped = pkr.retry(psi, ticker, time.Second, 1)
+			ticker.Stop()
+		} else {
+			ok, stopped = pkr._pingRetry(psi, p.owner.smap.get(), cmn.GCO.Get())
+		}
+		tassert.Errorf(t, ok && !stopped && pkr.conflict.Load() && calls.Load() == 1,
+			"last=%t: ok=%t stopped=%t conflict=%t calls=%d", last, ok, stopped, pkr.conflict.Load(), calls.Load())
+		pkr.closeCh()
+		tassert.Errorf(t, !pkr.conflict.Load(), "conflict carried over to next sweep")
+	}
+}
+
+// explicit recovery must not turn into an ordinary handoff
+func TestForceRejoinDestination(t *testing.T) {
+	p := newTestProxy(t, false)
+	p.keepalive = &palive{p: p, keepalive: keepalive{hb: newHB(time.Second)}}
+	smap := p.owner.smap.get().clone()
+	smap.UUID = cos.GenUUID()
+	var nsti cos.NodeStateInfo
+	smap.fill(&nsti) // the candidate still recognizes us as primary
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != apc.URLPathHealth.S {
+			t.Errorf("unexpected handoff: %s %s", r.Method, r.URL)
+		}
+		_, _ = w.Write(cos.MustMarshal(&nsti))
+	}))
+	t.Cleanup(srv.Close)
+	host, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	tassert.CheckFatal(t, err)
+	psi := newSnode("candidate", apc.Proxy)
+	psi.ControlNet.Init("http", host, port)
+	psi.PubNet = psi.ControlNet
+	smap.addProxy(psi)
+	p.owner.smap.put(smap)
+	for i, dst := range []string{"http://127.0.0.1:1", srv.URL} {
+		q := url.Values{apc.QparamForce: {"true"}, apc.QparamPrimaryCandidate: {dst}}
+		r := httptest.NewRequest(http.MethodPut, apc.URLPathCluProxy.Join(psi.ID())+"?"+q.Encode(), http.NoBody)
+		w := httptest.NewRecorder()
+		p.cluSetPrimary(w, r)
+		tassert.Errorf(t, w.Code >= http.StatusBadRequest && int(calls.Load()) == i && p.owner.smap.get() == smap,
+			"destination %s: status=%d calls=%d", dst, w.Code, calls.Load())
+	}
+}
 
 func TestSelfJoinConfirmation(t *testing.T) {
 	for _, test := range []struct {

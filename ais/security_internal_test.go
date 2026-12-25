@@ -1377,12 +1377,12 @@ func expireSignVerifyGrace(h *htrun) {
 }
 
 func forgedRedirect(method string) (*http.Request, *dpq) {
-	u := &url.URL{Path: "/v1/objects/bck/obj", RawQuery: "pid=attacker&utm=1"}
+	u := &url.URL{Path: "/v1/objects/bck/obj", RawQuery: "pid=" + testPrimaryID + "&utm=1"}
 	r := &http.Request{Method: method, URL: u, Header: http.Header{}}
 	r = r.WithContext(context.WithValue(r.Context(), keyReqNet, reqNetPub))
 
 	dpq := &dpq{}
-	dpq.sys.pid = "attacker"
+	dpq.sys.pid = testPrimaryID
 	dpq.sys.ptime = "1"
 	return r, dpq
 }
@@ -1418,6 +1418,30 @@ func TestObjVerbForgedRedirect(t *testing.T) {
 					"%s: expected ecode=%d, got ecode=%d err=%v", method, test.expectedCode, ecode, err)
 			}
 		})
+	}
+}
+
+// unsigned redirects, including the grace period after enabling signing
+func TestRedirectFormerPrimary(t *testing.T) {
+	for _, signing := range []bool{false, true} {
+		tgt := newTestTarget(t, &cmn.AuthConf{IntraCluster: &cmn.IntraClusterConf{RequestAuth: signing}})
+		next := tgt.owner.smap.get().clone()
+		next.Primary = newSnode("elected", apc.Proxy)
+		next.addProxy(next.Primary)
+		tgt.owner.smap.put(next)
+
+		r, dpq := forgedRedirect(http.MethodPut)
+		_, err := tgt.checkObjVerb(r, dpq) // former primary still a member
+		tassert.CheckFatal(t, err)
+
+		next = next.clone()
+		next.delProxy(testPrimaryID)
+		tgt.owner.smap.put(next)
+		for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodPost, http.MethodPatch} {
+			r, dpq := forgedRedirect(method)
+			code, err := tgt.checkObjVerb(r, dpq)
+			tassert.Fatalf(t, err != nil && code == http.StatusServiceUnavailable, "%s: status=%d, err=%v", method, code, err)
+		}
 	}
 }
 
@@ -1602,5 +1626,34 @@ func TestReversePubBodyLimit(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStalePrimaryPing(t *testing.T) {
+	p := newTestProxy(t, false)
+	smap := p.owner.smap.get().clone()
+	smap.UUID, smap.Version = cos.GenUUID(), 42
+	p.owner.smap.put(smap)
+	p.startup.node.Store(1)
+	p.startup.cluster.Store(1)
+	for _, test := range []struct {
+		net              reqNet
+		primary, version string
+		status           int
+	}{
+		{reqNetCtrl, "true", "41", http.StatusConflict},
+		{reqNetCtrl, "true", "42", http.StatusOK},
+		{reqNetCtrl, "", "41", http.StatusOK},
+		{reqNetPub, "true", "41", http.StatusOK},
+	} {
+		r := httptest.NewRequest(http.MethodGet, apc.URLPathHealth.S, http.NoBody)
+		r = r.WithContext(context.WithValue(r.Context(), keyReqNet, test.net))
+		r.Header.Set(apc.HdrSenderID, "former")
+		r.Header.Set(apc.HdrSenderName, meta.Pname("former"))
+		r.Header.Set(apc.HdrSenderIsPrimary, test.primary)
+		r.Header.Set(apc.HdrSenderSmapVer, test.version)
+		w := httptest.NewRecorder()
+		p.healthHandler(w, r)
+		tassert.Fatalf(t, w.Code == test.status && w.Body.Len() == 0, "%+v: got %d %q", test, w.Code, w.Body.String())
 	}
 }

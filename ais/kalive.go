@@ -7,6 +7,7 @@ package ais
 
 import (
 	"fmt"
+	"net/http"
 	"sync"
 	ratomic "sync/atomic"
 	"time"
@@ -52,9 +53,11 @@ type (
 		keepalive
 	}
 	palive struct {
-		p          *proxy
-		stoppedCh  chan struct{}
-		toRemoveCh chan *meta.Snode
+		p           *proxy
+		stoppedCh   chan struct{}
+		toRemoveCh  chan *meta.Snode
+		lastContact int64       // before the first failed ping (updateSmap only)
+		conflict    atomic.Bool // a proxy disputed our role during the sweep
 		keepalive
 	}
 	keepalive struct {
@@ -79,6 +82,7 @@ type (
 		HeardFrom(id string, now int64) int64 // callback for 'id' to respond
 		TimedOut(id string) bool              // true if 'id' didn't keepalive or called (via "heard") within the interval (above)
 
+		lastHeard(id string) int64
 		reg(id string)
 		set(interval time.Duration) bool
 	}
@@ -272,6 +276,17 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 				pkr.hb.HeardFrom(si.ID(), now) // effectively, yes
 				continue
 			}
+			// a proxy disputes our role. verify once after the sweep, never evict it for replying.
+			if pkr.primaryConflict(si, status) {
+				continue
+			}
+			// save before retries can refresh the timestamps
+			if status == 0 && pkr.lastContact == 0 {
+				pkr.lastContact = pkr.peerContact(smap, 0)
+				if pkr.lastContact == 0 {
+					pkr.lastContact = started
+				}
+			}
 			// otherwise, go keepalive with retries
 			nlog.Warningln(pkr.p.String(), "failed to fast-kalive", si.StringEx(), "err: [", err, status, "]")
 
@@ -285,6 +300,31 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 	if stopped = len(pkr.stoppedCh) > 0; stopped {
 		pkr.closeCh()
 		return true
+	}
+	rediscover := pkr.conflict.Load()
+	if !rediscover && pkr.lastContact != 0 {
+		next := pkr.peerContact(smap, pkr.lastContact)
+		if next == 0 {
+			// no replies yet. keep all peers, including those skipped this round.
+			pkr.closeCh()
+			return false
+		}
+		gap := time.Duration(next - pkr.lastContact)
+		if gap >= cos.ClampDuration(2*config.Timeout.MaxKeepalive.D(), 20*time.Second, time.Minute) {
+			nlog.Warningf("%s: possibly isolated for %v, checking primary in %s", p, gap, smap.StringEx())
+			rediscover = true
+		} else {
+			pkr.lastContact = 0
+		}
+	}
+	if rediscover {
+		pkr.closeCh()
+		current := p.owner.smap.get()
+		if !current.isPrimary(p.si) || current.UUID != smap.UUID || p.rejoinElected(current) {
+			pkr.lastContact = 0
+		}
+		// otherwise, keep all peers and ask again next time
+		return false
 	}
 	if len(pkr.toRemoveCh) == 0 {
 		return false
@@ -300,6 +340,34 @@ func (pkr *palive) updateSmap(config *cmn.Config) (stopped bool) {
 		}
 	}
 	return false
+}
+
+// before retries: latest contact with any active peer
+// after retries: earliest recorded reply since then, if any
+func (pkr *palive) peerContact(smap *smapX, after int64) (ts int64) {
+	for _, nm := range []meta.NodeMap{smap.Tmap, smap.Pmap} {
+		for sid, si := range nm {
+			if sid == pkr.p.SID() || si.InMaintOrDecomm() {
+				continue
+			}
+			last := pkr.hb.lastHeard(sid)
+			if after == 0 {
+				ts = max(ts, last)
+			} else if last > after && (ts == 0 || last < ts) {
+				ts = last
+			}
+		}
+	}
+	return ts
+}
+
+// direct ping or any retry: keep the peer and rediscover once after wg.Wait
+func (pkr *palive) primaryConflict(si *meta.Snode, status int) bool {
+	if status != http.StatusConflict || !si.IsProxy() {
+		return false
+	}
+	pkr.conflict.Store(true)
+	return true
 }
 
 // "slow-kalive"
@@ -335,6 +403,9 @@ func (pkr *palive) _pingRetry(si *meta.Snode, smap *smapX, config *cmn.Config) (
 		return true, false
 	}
 
+	if pkr.primaryConflict(si, status) {
+		return true, false
+	}
 	tout = config.Timeout.MaxKeepalive.D()
 	nlog.Warningln(pname, "failed to slow-kalive", sname, "- retrying [", err, status, tout, smap.StringEx(), "]")
 	pkr.statsT.Inc(stats.ErrKaliveCount)
@@ -356,6 +427,7 @@ func (pkr *palive) openCh(daemonCnt int) {
 }
 
 func (pkr *palive) closeCh() {
+	pkr.conflict.Store(false)
 	close(pkr.stoppedCh)
 	close(pkr.toRemoveCh)
 	pkr.stoppedCh, pkr.toRemoveCh = nil, nil
@@ -413,6 +485,10 @@ loop:
 	if cnt == 0 {
 		return fmt.Errorf("%s: nothing to do [%s, %s]", pkr.p.si, ctx.smap.StringEx(), metaction)
 	}
+	// nobody responds: assume that self is isolated, and keep the Smap to be able to find the cluster later
+	if clone.CountActiveTs() == 0 && clone.CountActivePs() == 1 {
+		return fmt.Errorf("%s: isolated? keeping %s [%s]", pkr.p.si, ctx.smap.StringEx(), metaction)
+	}
 	ctx.msg = &apc.ActMsg{Value: metaction}
 	return nil
 }
@@ -451,13 +527,15 @@ func (pkr *palive) retry(si *meta.Snode, ticker *time.Ticker, tout time.Duration
 				return true, false
 			}
 
+			if pkr.primaryConflict(si, status) {
+				return true, false
+			}
 			pkr.statsT.Inc(stats.ErrKaliveCount)
 			i++
 
 			if i >= kaNumRetries {
 				debug.Assert(i == kaNumRetries)
-				nlog.Errorln("slow-kalive failure after", i, "attempts - removing", si.StringEx(),
-					"from", smap.StringEx())
+				nlog.Errorln("slow-kalive failure after", i, "attempts to reach", si.StringEx(), "in", smap.StringEx())
 				return false, false
 			}
 
@@ -737,6 +815,13 @@ func (hb *heartBeat) TimedOut(id string) bool {
 	tim := ratomic.LoadInt64(val)
 
 	return mono.Since(tim) > hb.interval
+}
+
+func (hb *heartBeat) lastHeard(id string) int64 {
+	if v, ok := hb.last.Load(id); ok {
+		return ratomic.LoadInt64(v.(*int64))
+	}
+	return 0
 }
 
 func (hb *heartBeat) reg(id string) { hb.last.Store(id, new(int64)) }

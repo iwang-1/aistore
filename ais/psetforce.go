@@ -93,12 +93,111 @@ func (p *proxy) cluSetPrimary(w http.ResponseWriter, r *http.Request) {
 		p.writeErr(w, r, err)
 		return
 	}
-	if p.settingNewPrimary.CAS(false, true) {
-		p._setPrimary(w, r, npsi)
-		p.settingNewPrimary.Store(false)
-	} else {
-		nlog.Warningln(warnInProgress)
+	if !p.settingNewPrimary.CAS(false, true) {
+		p.writeErr(w, r, errors.New(warnInProgress), http.StatusConflict)
+		return
 	}
+	defer p.settingNewPrimary.Store(false)
+	q := r.URL.Query()
+	if dst := q.Get(apc.QparamPrimaryCandidate); dst != "" && cos.IsParseBool(q.Get(apc.QparamForce)) {
+		// split-brain: the elected primary may still be in our stale Smap
+		if !npsi.HasURL(dst) {
+			p.writeErrf(w, r, "%s: destination %q does not match %s", p, dst, npsi.StringEx())
+			return
+		}
+		if _, err := p.tryRejoinPrimary(smap, npsi); err != nil {
+			p.writeErr(w, r, err)
+		}
+		return
+	}
+	p._setPrimary(w, r, npsi)
+}
+
+// former primary: was isolated while the rest of the cluster elected another one (via keepalive)
+// - a single report is enough: the reported primary must then confirm (see tryRejoinPrimary)
+// - return false to try again: another primary is reported but failed to rejoin
+func (p *proxy) rejoinElected(smap *smapX) bool {
+	nsti := p.primaryChanged(smap, 1)
+	if nsti == nil {
+		return true // remain primary
+	}
+	psi := smap.GetProxy(nsti.Smap.Primary.ID)
+	if psi == nil {
+		nlog.Errorln(p.String(), "cannot rejoin: elected primary", nsti.Smap.Primary.ID, "is not in the local", smap.StringEx())
+		return false
+	}
+	if !p.settingNewPrimary.CAS(false, true) {
+		return false
+	}
+	done, err := p.tryRejoinPrimary(smap, psi)
+	p.settingNewPrimary.Store(false)
+	if err != nil {
+		nlog.Errorln(err)
+	}
+	return done
+}
+
+// recovery of a single isolated primary (no cluster-wide prepare/commit)
+func (p *proxy) tryRejoinPrimary(smap *smapX, psi *meta.Snode) (bool, error) {
+	q := url.Values{apc.QparamClusterInfo: []string{"true"}}
+	body, _, err := p.reqHealth(psi, cmn.Rom.MaxKeepalive(), q, smap, false)
+	if err != nil {
+		return false, err
+	}
+	nsti := extractCii(body, smap, p.si, psi)
+	if nsti == nil {
+		return false, fmt.Errorf("%s: cannot confirm cluster identity with %s", p, psi)
+	}
+	if nsti.Smap.Primary.ID != psi.ID() {
+		return false, fmt.Errorf("%s: cannot rejoin %s: reports primary %q", p, psi, nsti.Smap.Primary.ID)
+	}
+
+	// use the known control endpoint
+	// (not requiring the destination to disable rebalance: a single proxy is joining)
+	next, err := p._getSmap(psi.ControlNet.URL, nil)
+	if err != nil {
+		return false, err
+	}
+	if next.UUID != smap.UUID || next.Version <= smap.Version || next.isPresent(p.si) ||
+		!psi.EqNetID(next.Primary) || !psi.SameIncarnation(next.Primary) {
+		return false, fmt.Errorf("%s: cannot rejoin %s from %s", p, next.StringEx(), smap.StringEx())
+	}
+	if err := _checkFlags(next.Primary); err != nil {
+		return false, err
+	}
+	for _, nm := range []meta.NodeMap{smap.Pmap, smap.Tmap} {
+		for id, si := range nm {
+			if id != p.SID() && !next.isPresent(si) {
+				return false, fmt.Errorf("%s: cannot rejoin alone, %s also missing from %s", p, si, next.StringEx())
+			}
+		}
+	}
+
+	p.owner.smap.mu.Lock()
+	if p.owner.smap.get() != smap {
+		p.owner.smap.mu.Unlock()
+		return false, fmt.Errorf("%s: %s changed during recovery, retry", p, smap)
+	}
+	nlog.Warningf("%s: yielding %s to %s and rejoining", p, smap.StringEx(), next.StringEx())
+	p.metasyncer.becomeNonPrimary()
+	// as in adoptStartupSmap: report any higher software version with self-join
+	next = keepSoftVersion(next, smap)
+	next.Pmap[p.SID()] = p.startupSelf(next)
+	p.owner.smap.put(next) // in memory only
+	p.owner.smap.mu.Unlock()
+
+	if _, err = p.joinCluster(apc.ActSelfJoinProxy, psi.ControlNet.URL, psi.PubNet.URL); err != nil {
+		return true, err
+	}
+	// admission is asynchronous: wait for the elected primary's metasync
+	deadline := time.Now().Add(cmn.Rom.MaxKeepalive())
+	for time.Now().Before(deadline) {
+		if current := p.owner.smap.get(); current.Version > next.Version && current.IsPrimary(psi) && current.isPresent(p.si) {
+			return true, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return true, fmt.Errorf("%s: timed out waiting for %s to confirm self-join", p, psi)
 }
 
 func _checkFlags(npsi *meta.Snode) error {
@@ -420,14 +519,18 @@ func (p *proxy) forceJoin(w http.ResponseWriter, r *http.Request, npid string, q
 	freeCargs(cargs)
 }
 
-func (p *proxy) _getSmapCheckReady(baseURL string) (smap *smapX, err error) {
+func (p *proxy) _getSmapCheckReady(baseURL string) (*smapX, error) {
+	return p._getSmap(baseURL, http.Header{apc.HdrReadyToJoinClu: []string{"true"}})
+}
+
+func (p *proxy) _getSmap(baseURL string, hdr http.Header) (smap *smapX, err error) {
 	cargs := allocCargs()
 	{
 		cargs.req = cmn.HreqArgs{
 			Method: http.MethodGet,
 			Base:   baseURL,
 			Path:   apc.URLPathDae.S,
-			Header: http.Header{apc.HdrReadyToJoinClu: []string{"true"}},
+			Header: hdr,
 			Query:  url.Values{apc.QparamWhat: []string{apc.WhatSmap}},
 		}
 		cargs.timeout = apc.DefaultTimeout

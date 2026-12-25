@@ -820,7 +820,7 @@ func (t *target) _verifyUnsigned(r *http.Request, dpq *dpq, net reqNet) (ecode i
 	// RequiresProxyMediation rejects unmarked direct requests; it cannot authenticate
 	// the marker itself. See AuthConf.RequiresProxyMediation and docs/auth_validation.md.
 	if hasRedirectMarker(dpq) {
-		return 0, nil
+		return t.checkRedirectWrite(r.Method, dpq.sys.pid)
 	}
 
 	if net == reqNetPub {
@@ -885,6 +885,17 @@ func (t *target) _verifySigned(r *http.Request, dpq *dpq) (ecode int, err error)
 			sv = newVerifier(r, &t.htrun, svgrp)
 		}
 		return sv.verify(pid, smap.GetNode(pid), smap)
+	}
+	return t.checkRedirectWrite(r.Method, pid) // unsigned during grace
+}
+
+// a former primary can keep redirecting writes using stale placement after an election
+func (t *target) checkRedirectWrite(method, pid string) (int, error) {
+	if method != http.MethodGet && method != http.MethodHead {
+		if smap := t.owner.smap.get(); smap.GetProxy(pid) == nil {
+			return http.StatusServiceUnavailable, fmt.Errorf("%s: refusing %s redirected by %s outside %s",
+				t, method, meta.Pname(pid), smap.StringEx())
+		}
 	}
 	return 0, nil
 }

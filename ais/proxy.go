@@ -1467,6 +1467,9 @@ func (p *proxy) healthHandler(w http.ResponseWriter, r *http.Request) {
 	senderID = r.Header.Get(apc.HdrSenderID)
 	if senderID != "" && smap.GetProxy(senderID) != nil && admitted {
 		p.keepalive.heardFrom(senderID)
+	} else if admitted && p.stalePrimaryPing(r, smap) {
+		w.WriteHeader(http.StatusConflict)
+		return
 	}
 
 	// 4. non-primary
@@ -1540,12 +1543,29 @@ func (p *proxy) weightsReady(smap *smapX, senderSmapVer string) bool {
 	return err == nil && v >= wver
 }
 
+// one-way partition: the old primary can still ping us. hint only, no metadata.
+func (p *proxy) stalePrimaryPing(r *http.Request, smap *smapX) bool {
+	if r.URL.RawQuery != "" || r.Header.Get(apc.HdrSenderIsPrimary) != "true" || !p.ClusterStarted() {
+		return false
+	}
+	sid := r.Header.Get(apc.HdrSenderID)
+	if sid == "" || !smap.isPrimary(p.si) || smap.GetNode(sid) != nil {
+		return false
+	}
+	ver, err := strconv.ParseInt(r.Header.Get(apc.HdrSenderSmapVer), 10, 64)
+	return err == nil && ver > 0 && ver < smap.version()
+}
+
 func (p *proxy) _health(w http.ResponseWriter, r *http.Request, plainPing bool) bool {
 	if _reqNet(r) == reqNetCtrl {
 		if ecode, err := p.checkIntra(r, nil /*smap*/, false /*only primary*/); err != nil {
 			if plainPing {
 				if cmn.Rom.V(4, cos.ModAIS) {
 					nlog.Warningln("[health]", p.String(), "rejected intra-control request:", err)
+				}
+				if p.stalePrimaryPing(r, p.owner.smap.get()) {
+					w.WriteHeader(http.StatusConflict)
+					return true
 				}
 				w.WriteHeader(http.StatusOK) // liveness only
 			} else {

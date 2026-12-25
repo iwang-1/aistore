@@ -696,6 +696,11 @@ func TestObjectRejectsOversizedMergedCustomMD(t *testing.T) {
 }
 
 func testOversizedMergedCustomMD(t *testing.T, method string) {
+	prev := mockTarget.owner.smap.get()
+	smap := placementTestSmap()
+	mockTarget.owner.smap.put(smap)
+	t.Cleanup(func() { mockTarget.owner.smap.put(prev) })
+
 	objName := "merged-custom-md-limit-" + strings.ToLower(method)
 	existing := strings.Repeat("a", 2030)
 	data := []byte("0123456789")
@@ -720,7 +725,7 @@ func testOversizedMergedCustomMD(t *testing.T, method string) {
 
 	send := func(custom cos.StrKVs) int {
 		q := url.Values{}
-		q.Set(apc.QparamPID, "p1")
+		q.Set(apc.QparamPID, smap.Primary.ID())
 		q.Set(apc.QparamUnixTime, unixNano2S(time.Now().UnixNano()))
 		body := data
 		if method == http.MethodPatch {

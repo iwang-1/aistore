@@ -1801,9 +1801,10 @@ func (h *htrun) reqHealth(si *meta.Snode, tout time.Duration, q url.Values, smap
 	b, status, err := res.bytes, res.status, res.err
 	freeCR(res)
 
-	if err == nil {
+	// don't mask a primary conflict with a successful public liveness probe
+	if err == nil || (status == http.StatusConflict && si.IsProxy() && len(q) == 0) {
 		freeCargs(cargs)
-		return b, status, nil
+		return b, status, err
 	}
 
 	ni, no := h.si.String(), si.StringEx()
@@ -1862,6 +1863,20 @@ func (h *htrun) bcastHealth(smap *smapX, checkAll bool) (*cos.NodeStateInfo, int
 	nlog.Infoln("flags:", c.maxNsti.Flags.String())
 
 	return c.maxNsti, c.cnt
+}
+
+// ask all nodes; return non-nil iff at least `confirmations` nodes report
+// a different primary and a newer Smap (same UUID)
+func (h *htrun) primaryChanged(smap *smapX, confirmations int) *cos.NodeStateInfo {
+	nsti, cnt := h.bcastHealth(smap, true /*checkAll*/)
+	if nsti == nil || nsti.Smap.Version <= smap.version() || nsti.Smap.Primary.ID == smap.Primary.ID() {
+		return nil
+	}
+	if cnt < min(confirmations, smap.CountActivePs()+smap.CountActiveTs()-1) {
+		return nil
+	}
+	nlog.Warningf("%s: change of primary %s => %s - must rejoin", h.si, smap.Primary.ID(), nsti.Smap.Primary.ID)
+	return nsti
 }
 
 func (h *htrun) _bch(c *getMaxCii, smap *smapX, nodeTy string) {
@@ -3323,16 +3338,7 @@ func (c *startupPoll) primaryChanged(smap *smapX) *cos.NodeStateInfo {
 	}
 	c.nextDisc = c.total + c.config.Timeout.Startup.D()/2
 
-	nsti, cnt := c.h.bcastHealth(smap, true /*checkAll*/)
-	if nsti == nil || nsti.Smap.Version <= smap.version() || cnt < maxVerConfirmations {
-		return nil
-	}
-	pid := smap.Primary.ID()
-	if nsti.Smap.Primary.ID == pid {
-		return nil
-	}
-	nlog.Warningf("%s: change of primary %s => %s - must rejoin", c.h.si, pid, nsti.Smap.Primary.ID)
-	return nsti
+	return c.h.primaryChanged(smap, maxVerConfirmations)
 }
 
 // update maintenance flags, check cluster ID (FATAL if different), and log
